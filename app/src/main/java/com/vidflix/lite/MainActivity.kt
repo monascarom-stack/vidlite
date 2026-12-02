@@ -145,15 +145,16 @@ fun Screen() {
     var done by remember { mutableStateOf<Uri?>(null) }
     var later by remember { mutableStateOf((prefs.getStringSet("later", emptySet()) ?: emptySet()).toList()) }
 
+    var upd by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
         try {
             withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().init(ctx.applicationContext)
                 FFmpeg.getInstance().init(ctx.applicationContext)
-                try { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel.NIGHTLY) } catch (e: Exception) {}
+                upd = try { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel.NIGHTLY).toString() } catch (e: Exception) { "ব্যর্থ: " + e.message }
             }
             ready = true
-            msg = "লিংক দিয়ে বিশ্লেষণ চাপুন"
+            msg = "ইঞ্জিন প্রস্তুত | আপডেট: $upd"
         } catch (e: Exception) {
             msg = "ইঞ্জিন চালু হয়নি: ${e.message}"
         }
