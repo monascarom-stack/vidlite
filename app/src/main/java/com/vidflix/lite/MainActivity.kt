@@ -151,7 +151,7 @@ fun Screen() {
             withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().init(ctx.applicationContext)
                 FFmpeg.getInstance().init(ctx.applicationContext)
-                upd = try { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel.NIGHTLY).toString() } catch (e: Exception) { "ব্যর্থ: " + e.message }
+                upd = listOf(YoutubeDL.UpdateChannel.STABLE, YoutubeDL.UpdateChannel.NIGHTLY).joinToString(" ") { ch -> try { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, ch).toString() } catch (e: Exception) { "ERR(" + e.message + " / " + e.cause + ")" } }
             }
             ready = true
             msg = "ইঞ্জিন প্রস্তুত | আপডেট: $upd"
