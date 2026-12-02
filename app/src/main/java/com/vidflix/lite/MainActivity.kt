@@ -48,8 +48,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val scheme = if (isSystemInDarkTheme()) darkColorScheme(primary = GREEN)
-            else lightColorScheme(primary = GREEN)
+            val scheme = if (isSystemInDarkTheme()) darkColorScheme(primary = GREEN, onPrimary = Color.White)
+            else lightColorScheme(primary = GREEN, onPrimary = Color.White)
             MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize()) { Screen() }
             }
@@ -150,6 +150,7 @@ fun Screen() {
             withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().init(ctx.applicationContext)
                 FFmpeg.getInstance().init(ctx.applicationContext)
+                try { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel.NIGHTLY) } catch (e: Exception) {}
             }
             ready = true
             msg = "লিংক দিয়ে বিশ্লেষণ চাপুন"
