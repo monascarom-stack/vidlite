@@ -1,26 +1,34 @@
 package com.vidflix.lite
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Size
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -38,11 +46,14 @@ import java.io.File
 
 private val GREEN = Color(0xFF2E7D32)
 private const val PID = "vidlite-download"
+private const val APP_NAME = "VIDSNAP"
 
 data class Opt(
     val label: String, val note: String, val size: String,
     val audio: Boolean, val fmt: String, val mp3: Boolean = false
 )
+
+data class Item(val uri: Uri, val name: String, val size: Long, val mime: String)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,6 +111,37 @@ private fun saveToDownloads(ctx: Context, f: File): Uri? {
     return uri
 }
 
+private fun loadVideos(ctx: Context): List<Item> {
+    val out = mutableListOf<Item>()
+    val proj = arrayOf(
+        MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME,
+        MediaStore.Downloads.SIZE, MediaStore.Downloads.MIME_TYPE
+    )
+    try {
+        ctx.contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+            "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?", arrayOf("Download/VidLite%"),
+            "${MediaStore.Downloads.DATE_ADDED} DESC"
+        )?.use { c ->
+            while (c.moveToNext()) {
+                out += Item(
+                    ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0)),
+                    c.getString(1) ?: "", c.getLong(2), c.getString(3) ?: ""
+                )
+            }
+        }
+    } catch (_: Exception) {
+    }
+    return out
+}
+
+private fun openUri(ctx: Context, uri: Uri, mime: String? = null) {
+    val m = mime ?: ctx.contentResolver.getType(uri) ?: "*/*"
+    val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, m)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    ctx.startActivity(Intent.createChooser(i, "চালান"))
+}
+
 private suspend fun download(ctx: Context, url: String, o: Opt, onProgress: (Float) -> Unit): Uri? =
     withContext(Dispatchers.IO) {
         val tmp = File(ctx.getExternalFilesDir(null), "tmp")
@@ -127,13 +169,38 @@ private suspend fun download(ctx: Context, url: String, o: Opt, onProgress: (Flo
     }
 
 @Composable
+fun Thumb(item: Item) {
+    val ctx = LocalContext.current
+    val bmp by produceState<Bitmap?>(null, item.uri) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                ctx.contentResolver.loadThumbnail(item.uri, Size(240, 135), null)
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+    Box(
+        Modifier.size(96.dp, 60.dp).clip(RoundedCornerShape(8.dp)).background(Color(0x33888888)),
+        contentAlignment = Alignment.Center
+    ) {
+        val b = bmp
+        if (b != null) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Text(if (item.mime.startsWith("audio")) "♪" else "▶", fontSize = 22.sp)
+    }
+}
+
+@Composable
 fun Screen() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val clip = LocalClipboardManager.current
     val prefs = remember { ctx.getSharedPreferences("vl", Context.MODE_PRIVATE) }
 
+    var page by remember { mutableIntStateOf(0) }
+    var refresh by remember { mutableIntStateOf(0) }
     var ready by remember { mutableStateOf(false) }
+    var upd by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
     var opts by remember { mutableStateOf(listOf<Opt>()) }
@@ -145,16 +212,22 @@ fun Screen() {
     var done by remember { mutableStateOf<Uri?>(null) }
     var later by remember { mutableStateOf((prefs.getStringSet("later", emptySet()) ?: emptySet()).toList()) }
 
-    var upd by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
         try {
             withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().init(ctx.applicationContext)
                 FFmpeg.getInstance().init(ctx.applicationContext)
-                upd = listOf(YoutubeDL.UpdateChannel.STABLE, YoutubeDL.UpdateChannel.NIGHTLY).joinToString(" ") { ch -> try { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, ch).toString() } catch (e: Exception) { "ERR(" + e.message + " / " + e.cause + ")" } }
+                upd = listOf(YoutubeDL.UpdateChannel.STABLE, YoutubeDL.UpdateChannel.NIGHTLY)
+                    .joinToString(" ") { ch ->
+                        try {
+                            YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, ch).toString()
+                        } catch (e: Exception) {
+                            "ERR(" + e.message + ")"
+                        }
+                    }
             }
             ready = true
-            msg = "ইঞ্জিন প্রস্তুত | আপডেট: $upd"
+            msg = "লিংক দিয়ে বিশ্লেষণ চাপুন"
         } catch (e: Exception) {
             msg = "ইঞ্জিন চালু হয়নি: ${e.message}"
         }
@@ -191,7 +264,8 @@ fun Screen() {
             try {
                 val uri = download(ctx, url.trim(), o) { p -> progress = p / 100f }
                 done = uri
-                msg = if (uri != null) "✔ সম্পন্ন — Download/VidLite ফোল্ডারে সেভ হয়েছে" else "ফাইল পাওয়া যায়নি"
+                refresh++
+                msg = if (uri != null) "✔ সম্পন্ন — \"আমার ভিডিও\" ট্যাবে দেখুন" else "ফাইল পাওয়া যায়নি"
             } catch (e: Exception) {
                 msg = "বন্ধ/ব্যর্থ: ${e.message?.take(150)}"
             }
@@ -199,93 +273,129 @@ fun Screen() {
         }
     }
 
-    fun openFile(uri: Uri) {
-        val mime = ctx.contentResolver.getType(uri) ?: "*/*"
-        val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        ctx.startActivity(Intent.createChooser(i, "চালান"))
-    }
-
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().background(GREEN).padding(16.dp)) {
-            Text("⬇ বিনে পয়সার ডাউনলোডার", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("⬇ $APP_NAME", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
-            OutlinedTextField(
-                value = url, onValueChange = { url = it },
-                label = { Text("🔗 লিংক") }, modifier = Modifier.fillMaxWidth(), minLines = 2
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { clip.getText()?.text?.let { url = it.trim() } }) { Text("পেস্ট") }
-                OutlinedButton(onClick = { url = ""; opts = emptyList(); sel = null }) { Text("মুছুন") }
-                OutlinedButton(onClick = {
-                    if (url.isNotBlank() && url.trim() !in later) saveLater(later + url.trim())
-                }) { Text("⏱ পরে") }
-            }
-            Spacer(Modifier.height(8.dp))
-            Button(
-                onClick = { analyze() }, enabled = ready && !busy && url.isNotBlank(),
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("বিশ্লেষণ করুন") }
+        TabRow(selectedTabIndex = page) {
+            Tab(selected = page == 0, onClick = { page = 0 }, text = { Text("⬇ ডাউনলোড") })
+            Tab(selected = page == 1, onClick = { page = 1; refresh++ }, text = { Text("📁 আমার ভিডিও") })
+        }
 
-            Spacer(Modifier.height(10.dp))
-            Text(msg, color = GREEN, fontWeight = FontWeight.Bold)
-            if (title.isNotEmpty()) Text(title, maxLines = 2, fontSize = 14.sp)
-            if (busy && opts.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-            }
-
-            if (opts.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                TabRow(selectedTabIndex = tab) {
-                    listOf("সব", "ভিডিও", "অডিও").forEachIndexed { i, t ->
-                        Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
-                    }
+        if (page == 1) {
+            val files = remember(refresh, page) { loadVideos(ctx) }
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
+                if (files.isEmpty()) {
+                    Text("এখনো কোনো ডাউনলোড নেই", modifier = Modifier.padding(top = 20.dp))
+                    Text(
+                        "(পুরোনো ভার্সনে নামানো ফাইল এখানে না-ও দেখা যেতে পারে, ফাইল ম্যানেজারে Download/VidLite ফোল্ডারে পাবেন)",
+                        fontSize = 12.sp
+                    )
                 }
-                val shown = opts.filter { tab == 0 || (tab == 1 && !it.audio) || (tab == 2 && it.audio) }
-                shown.forEach { o ->
+                files.forEach { f ->
                     Row(
-                        Modifier.fillMaxWidth().clickable { sel = o }.padding(vertical = 4.dp),
+                        Modifier.fillMaxWidth().clickable { openUri(ctx, f.uri, f.mime) }.padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        RadioButton(selected = sel == o, onClick = { sel = o })
+                        Thumb(f)
+                        Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(o.label, fontWeight = FontWeight.Bold)
-                            Text(o.note, fontSize = 12.sp)
+                            Text(f.name, maxLines = 2, fontSize = 14.sp)
+                            Text(mb(f.size), fontSize = 12.sp, color = GREEN)
                         }
-                        Text(o.size, fontSize = 13.sp)
+                        TextButton(onClick = {
+                            try {
+                                ctx.contentResolver.delete(f.uri, null, null)
+                            } catch (e: Exception) {
+                                msg = "মোছা যায়নি"
+                            }
+                            refresh++
+                        }) { Text("✕") }
                     }
                 }
+            }
+        } else {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
+                OutlinedTextField(
+                    value = url, onValueChange = { url = it },
+                    label = { Text("🔗 লিংক") }, modifier = Modifier.fillMaxWidth(), minLines = 2
+                )
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { startDownload() }, enabled = !busy && sel != null,
-                        modifier = Modifier.weight(1f)
-                    ) { Text("⬇ ডাউনলোড") }
-                    Button(
-                        onClick = { try { YoutubeDL.getInstance().destroyProcessById(PID) } catch (_: Exception) {} },
-                        enabled = busy,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
-                    ) { Text("■ থামান") }
+                    OutlinedButton(onClick = { clip.getText()?.text?.let { url = it.trim() } }) { Text("পেস্ট") }
+                    OutlinedButton(onClick = { url = ""; opts = emptyList(); sel = null }) { Text("মুছুন") }
+                    OutlinedButton(onClick = {
+                        if (url.isNotBlank() && url.trim() !in later) saveLater(later + url.trim())
+                    }) { Text("⏱ পরে") }
                 }
-                done?.let { u ->
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { openFile(u) }, modifier = Modifier.fillMaxWidth()) { Text("▶ চালান") }
-                }
-            }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { analyze() }, enabled = ready && !busy && url.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("বিশ্লেষণ করুন") }
 
-            if (later.isNotEmpty()) {
-                Spacer(Modifier.height(18.dp))
-                Text("⏱ পরে ডাউনলোডের তালিকা", fontWeight = FontWeight.Bold)
-                later.forEach { l ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            l, maxLines = 1, fontSize = 13.sp,
-                            modifier = Modifier.weight(1f).clickable { url = l }.padding(vertical = 8.dp)
-                        )
-                        TextButton(onClick = { saveLater(later - l) }) { Text("✕") }
+                Spacer(Modifier.height(10.dp))
+                Text(msg, color = GREEN, fontWeight = FontWeight.Bold)
+                if (upd.contains("ERR")) Text("(ইঞ্জিন আপডেট ব্যর্থ — ইন্টারনেট চেক করুন)", fontSize = 12.sp)
+                if (title.isNotEmpty()) Text(title, maxLines = 2, fontSize = 14.sp)
+                if (busy && opts.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                }
+
+                if (opts.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    TabRow(selectedTabIndex = tab) {
+                        listOf("সব", "ভিডিও", "অডিও").forEachIndexed { i, t ->
+                            Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
+                        }
+                    }
+                    val shown = opts.filter { tab == 0 || (tab == 1 && !it.audio) || (tab == 2 && it.audio) }
+                    shown.forEach { o ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { sel = o }.padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = sel == o, onClick = { sel = o })
+                            Column(Modifier.weight(1f)) {
+                                Text(o.label, fontWeight = FontWeight.Bold)
+                                Text(o.note, fontSize = 12.sp)
+                            }
+                            Text(o.size, fontSize = 13.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { startDownload() }, enabled = !busy && sel != null,
+                            modifier = Modifier.weight(1f)
+                        ) { Text("⬇ ডাউনলোড") }
+                        Button(
+                            onClick = { try { YoutubeDL.getInstance().destroyProcessById(PID) } catch (_: Exception) {} },
+                            enabled = busy,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+                        ) { Text("■ থামান") }
+                    }
+                    done?.let { u ->
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { openUri(ctx, u) }, modifier = Modifier.weight(1f)) { Text("▶ চালান") }
+                            OutlinedButton(onClick = { page = 1; refresh++ }, modifier = Modifier.weight(1f)) { Text("📁 তালিকা") }
+                        }
+                    }
+                }
+
+                if (later.isNotEmpty()) {
+                    Spacer(Modifier.height(18.dp))
+                    Text("⏱ পরে ডাউনলোডের তালিকা", fontWeight = FontWeight.Bold)
+                    later.forEach { l ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                l, maxLines = 1, fontSize = 13.sp,
+                                modifier = Modifier.weight(1f).clickable { url = l }.padding(vertical = 8.dp)
+                            )
+                            TextButton(onClick = { saveLater(later - l) }) { Text("✕") }
+                        }
                     }
                 }
             }
