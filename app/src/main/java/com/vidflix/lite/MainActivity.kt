@@ -214,6 +214,7 @@ fun Screen() {
     var useCookies by remember { mutableStateOf(prefs.getBoolean("usecookies", true)) }
     var ready by remember { mutableStateOf(false) }
     var upd by remember { mutableStateOf("") }
+    var xargs by remember { mutableStateOf<String?>(null) }
     var url by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
     var opts by remember { mutableStateOf(listOf<Opt>()) }
@@ -251,7 +252,7 @@ fun Screen() {
                         try {
                             YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, ch).toString()
                         } catch (e: Exception) {
-                            "ERR(" + e.message + ")"
+                            "ERR(" + e.message + " / " + e.cause?.message + ")"
                         }
                     }
             }
@@ -274,12 +275,33 @@ fun Screen() {
             if (!DlState.running) { DlState.doneUri = null; DlState.message = "" }
             msg = "বিশ্লেষণ হচ্ছে..."
             try {
-                val req = YoutubeDLRequest(url.trim())
-                req.addOption("--no-playlist")
-                if (useCookies && cookieFile.exists()) req.addOption("--cookies", cookieFile.absolutePath)
-                val info = withContext(Dispatchers.IO) { YoutubeDL.getInstance().getInfo(req) }
-                title = info.title ?: ""
-                opts = buildOptions(info)
+                val isYt = url.contains("youtu")
+                val attempts: List<String?> =
+                    if (isYt) listOf(
+                        null, "youtube:player_client=android_vr", "youtube:player_client=tv",
+                        "youtube:player_client=web_safari", "youtube:player_client=mweb"
+                    ) else listOf(null)
+                var info: VideoInfo? = null
+                var lastErr: Exception? = null
+                xargs = null
+                for (a in attempts) {
+                    val req = YoutubeDLRequest(url.trim())
+                    req.addOption("--no-playlist")
+                    req.addOption("--extractor-retries", "1")
+                    if (a != null) req.addOption("--extractor-args", a)
+                    if (useCookies && cookieFile.exists()) req.addOption("--cookies", cookieFile.absolutePath)
+                    try {
+                        info = withContext(Dispatchers.IO) { YoutubeDL.getInstance().getInfo(req) }
+                        xargs = a
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                        msg = "আবার চেষ্টা করা হচ্ছে..."
+                    }
+                }
+                val got = info ?: throw (lastErr ?: Exception("অজানা ত্রুটি"))
+                title = got.title ?: ""
+                opts = buildOptions(got)
                 sel = opts.firstOrNull()
                 msg = if (opts.isEmpty()) "কোনো ফরম্যাট পাওয়া যায়নি" else "ফরম্যাট বেছে নিন"
             } catch (e: Exception) {
@@ -297,6 +319,7 @@ fun Screen() {
             .putExtra("audio", o.audio)
             .putExtra("mp3", o.mp3)
             .putExtra("cookies", useCookies && cookieFile.exists())
+            .putExtra("xargs", xargs)
         try {
             DlState.running = true
             DlState.doneUri = null
@@ -453,7 +476,9 @@ fun Screen() {
 
                 Spacer(Modifier.height(10.dp))
                 Text(msg, color = GREEN, fontWeight = FontWeight.Bold)
-                if (upd.contains("ERR")) Text("(ইঞ্জিন আপডেট ব্যর্থ — ইন্টারনেট চেক করুন)", fontSize = 12.sp)
+                if (upd.isNotEmpty() && !upd.contains("DONE") && !upd.contains("ALREADY")) {
+                    Text("ইঞ্জিন আপডেট: " + upd.take(220), fontSize = 12.sp)
+                }
                 if (title.isNotEmpty()) Text(title, maxLines = 2, fontSize = 14.sp)
 
                 if (DlState.message.isNotEmpty()) {

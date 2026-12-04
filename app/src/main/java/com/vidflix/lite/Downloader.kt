@@ -82,7 +82,7 @@ private fun saveViaMediaStore(ctx: Context, f: File): Uri? {
 
 fun runDownload(
     ctx: Context, url: String, fmt: String, audio: Boolean, mp3: Boolean,
-    useCookies: Boolean, onProgress: (Float) -> Unit
+    useCookies: Boolean, xargs: String?, onProgress: (Float) -> Unit
 ): Uri? {
     val tmp = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "tmp")
     tmp.deleteRecursively()
@@ -93,6 +93,7 @@ fun runDownload(
     req.addOption("-f", fmt)
     val cf = File(ctx.filesDir, "cookies.txt")
     if (useCookies && cf.exists()) req.addOption("--cookies", cf.absolutePath)
+    if (xargs != null) req.addOption("--extractor-args", xargs)
     if (audio) {
         if (mp3) {
             req.addOption("-x")
@@ -180,6 +181,7 @@ class DownloadService : Service() {
         val audio = intent.getBooleanExtra("audio", false)
         val mp3 = intent.getBooleanExtra("mp3", false)
         val cookies = intent.getBooleanExtra("cookies", false)
+        val xargs = intent.getStringExtra("xargs")
 
         DlState.running = true
         DlState.doneUri = null
@@ -192,7 +194,7 @@ class DownloadService : Service() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 var last = -1
-                val uri = runDownload(applicationContext, url, fmt, audio, mp3, cookies) { p ->
+                val uri = runDownload(applicationContext, url, fmt, audio, mp3, cookies, xargs) { p ->
                     DlState.progress = p / 100f
                     val pct = p.toInt()
                     if (pct in 0..100 && pct != last) {
