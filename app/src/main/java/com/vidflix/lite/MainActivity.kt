@@ -1,18 +1,25 @@
 package com.vidflix.lite
 
 import android.content.ContentUris
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.ThumbnailUtils
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Size
 import android.webkit.MimeTypeMap
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.annotation.RequiresApi
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +41,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -45,8 +54,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 private val GREEN = Color(0xFF2E7D32)
-private const val PID = "vidlite-download"
-private const val APP_NAME = "VIDSNAP"
+private const val FB_UA =
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
 data class Opt(
     val label: String, val note: String, val size: String,
@@ -98,20 +107,21 @@ fun buildOptions(info: VideoInfo): List<Opt> {
     return out
 }
 
-private fun saveToDownloads(ctx: Context, f: File): Uri? {
-    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension) ?: "application/octet-stream"
-    val values = ContentValues().apply {
-        put(MediaStore.Downloads.DISPLAY_NAME, f.name)
-        put(MediaStore.Downloads.MIME_TYPE, mime)
-        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VidLite")
-    }
-    val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-    ctx.contentResolver.openOutputStream(uri)?.use { out -> f.inputStream().use { it.copyTo(out) } }
-    f.delete()
-    return uri
+private fun loadVideos(ctx: Context): List<Item> =
+    if (Build.VERSION.SDK_INT >= 29) loadVideosQ(ctx) else loadVideosLegacy()
+
+@Suppress("DEPRECATION")
+private fun loadVideosLegacy(): List<Item> {
+    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VidLite")
+    val mm = MimeTypeMap.getSingleton()
+    return (dir.listFiles() ?: emptyArray())
+        .filter { it.isFile && !it.name.endsWith(".part") }
+        .sortedByDescending { it.lastModified() }
+        .map { Item(Uri.fromFile(it), it.name, it.length(), mm.getMimeTypeFromExtension(it.extension) ?: "") }
 }
 
-private fun loadVideos(ctx: Context): List<Item> {
+@RequiresApi(29)
+private fun loadVideosQ(ctx: Context): List<Item> {
     val out = mutableListOf<Item>()
     val proj = arrayOf(
         MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME,
@@ -135,38 +145,36 @@ private fun loadVideos(ctx: Context): List<Item> {
     return out
 }
 
-private fun openUri(ctx: Context, uri: Uri, mime: String? = null) {
-    val m = mime ?: ctx.contentResolver.getType(uri) ?: "*/*"
-    val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, m)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    ctx.startActivity(Intent.createChooser(i, "চালান"))
+private fun play(ctx: Context, uri: Uri) {
+    ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra("uri", uri.toString()))
 }
 
-private suspend fun download(ctx: Context, url: String, o: Opt, onProgress: (Float) -> Unit): Uri? =
-    withContext(Dispatchers.IO) {
-        val tmp = File(ctx.getExternalFilesDir(null), "tmp")
-        tmp.deleteRecursively()
-        tmp.mkdirs()
-        val req = YoutubeDLRequest(url)
-        req.addOption("--no-playlist")
-        req.addOption("-o", tmp.absolutePath + "/%(title).80B.%(ext)s")
-        req.addOption("-f", o.fmt)
-        if (o.audio) {
-            if (o.mp3) {
-                req.addOption("-x")
-                req.addOption("--audio-format", "mp3")
-                req.addOption("--audio-quality", "0")
-            }
-        } else {
-            req.addOption("--merge-output-format", "mp4")
-        }
-        YoutubeDL.getInstance().execute(req, PID) { p, _, _ -> onProgress(p) }
-        val f = tmp.listFiles()
-            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-            ?.maxByOrNull { it.lastModified() }
-            ?: return@withContext null
-        saveToDownloads(ctx, f)
+/** Reads Facebook cookies from the in-app WebView and writes a Netscape cookies.txt (app-private). */
+private fun saveFbCookies(ctx: Context): Boolean {
+    val cm = CookieManager.getInstance()
+    val raw = listOf("https://www.facebook.com", "https://m.facebook.com", "https://facebook.com")
+        .mapNotNull { cm.getCookie(it) }.joinToString("; ")
+    if (!raw.contains("c_user=")) return false
+    val exp = System.currentTimeMillis() / 1000 + 31536000L
+    val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+    val seen = HashSet<String>()
+    raw.split(";").map { it.trim() }.filter { it.contains("=") }.forEach {
+        val name = it.substringBefore("=")
+        val value = it.substringAfter("=")
+        if (seen.add(name)) sb.append(".facebook.com\tTRUE\t/\tTRUE\t").append(exp)
+            .append("\t").append(name).append("\t").append(value).append("\n")
     }
+    File(ctx.filesDir, "cookies.txt").writeText(sb.toString())
+    return true
+}
+
+@Suppress("DEPRECATION")
+private fun thumbOf(ctx: Context, uri: Uri): Bitmap? =
+    if (Build.VERSION.SDK_INT >= 29) thumbQ(ctx, uri)
+    else uri.path?.let { ThumbnailUtils.createVideoThumbnail(it, MediaStore.Video.Thumbnails.MINI_KIND) }
+
+@RequiresApi(29)
+private fun thumbQ(ctx: Context, uri: Uri): Bitmap = ctx.contentResolver.loadThumbnail(uri, Size(240, 135), null)
 
 @Composable
 fun Thumb(item: Item) {
@@ -174,7 +182,7 @@ fun Thumb(item: Item) {
     val bmp by produceState<Bitmap?>(null, item.uri) {
         value = withContext(Dispatchers.IO) {
             try {
-                ctx.contentResolver.loadThumbnail(item.uri, Size(240, 135), null)
+                thumbOf(ctx, item.uri)
             } catch (e: Exception) {
                 null
             }
@@ -196,9 +204,14 @@ fun Screen() {
     val scope = rememberCoroutineScope()
     val clip = LocalClipboardManager.current
     val prefs = remember { ctx.getSharedPreferences("vl", Context.MODE_PRIVATE) }
+    val cookieFile = remember { File(ctx.filesDir, "cookies.txt") }
 
     var page by remember { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
+    var cookieVer by remember { mutableIntStateOf(0) }
+    var fbLogin by remember { mutableStateOf(false) }
+    var cookieMsg by remember { mutableStateOf("") }
+    var useCookies by remember { mutableStateOf(prefs.getBoolean("usecookies", true)) }
     var ready by remember { mutableStateOf(false) }
     var upd by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
@@ -207,12 +220,28 @@ fun Screen() {
     var tab by remember { mutableIntStateOf(0) }
     var sel by remember { mutableStateOf<Opt?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var progress by remember { mutableFloatStateOf(0f) }
     var msg by remember { mutableStateOf("ইঞ্জিন চালু হচ্ছে... (প্রথমবার একটু সময় লাগে)") }
-    var done by remember { mutableStateOf<Uri?>(null) }
     var later by remember { mutableStateOf((prefs.getStringSet("later", emptySet()) ?: emptySet()).toList()) }
 
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val storagePerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val pickCookie = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use { i ->
+                    cookieFile.outputStream().use { o -> i.copyTo(o) }
+                }
+                cookieMsg = "✔ cookies.txt সেভ হয়েছে"
+            } catch (e: Exception) {
+                cookieMsg = "ফাইল পড়া যায়নি"
+            }
+            cookieVer++
+        }
+    }
+
     LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT < 29) storagePerm.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
         try {
             withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().init(ctx.applicationContext)
@@ -241,10 +270,14 @@ fun Screen() {
     fun analyze() {
         if (url.isBlank()) return
         scope.launch {
-            busy = true; opts = emptyList(); sel = null; done = null; title = ""
+            busy = true; opts = emptyList(); sel = null; title = ""
+            if (!DlState.running) { DlState.doneUri = null; DlState.message = "" }
             msg = "বিশ্লেষণ হচ্ছে..."
             try {
-                val info = withContext(Dispatchers.IO) { YoutubeDL.getInstance().getInfo(url.trim()) }
+                val req = YoutubeDLRequest(url.trim())
+                req.addOption("--no-playlist")
+                if (useCookies && cookieFile.exists()) req.addOption("--cookies", cookieFile.absolutePath)
+                val info = withContext(Dispatchers.IO) { YoutubeDL.getInstance().getInfo(req) }
                 title = info.title ?: ""
                 opts = buildOptions(info)
                 sel = opts.firstOrNull()
@@ -258,18 +291,21 @@ fun Screen() {
 
     fun startDownload() {
         val o = sel ?: return
-        scope.launch {
-            busy = true; progress = 0f; done = null
-            msg = "ডাউনলোড হচ্ছে..."
-            try {
-                val uri = download(ctx, url.trim(), o) { p -> progress = p / 100f }
-                done = uri
-                refresh++
-                msg = if (uri != null) "✔ সম্পন্ন — \"আমার ভিডিও\" ট্যাবে দেখুন" else "ফাইল পাওয়া যায়নি"
-            } catch (e: Exception) {
-                msg = "বন্ধ/ব্যর্থ: ${e.message?.take(150)}"
-            }
-            busy = false
+        val i = Intent(ctx, DownloadService::class.java)
+            .putExtra("url", url.trim())
+            .putExtra("fmt", o.fmt)
+            .putExtra("audio", o.audio)
+            .putExtra("mp3", o.mp3)
+            .putExtra("cookies", useCookies && cookieFile.exists())
+        try {
+            DlState.running = true
+            DlState.doneUri = null
+            DlState.progress = 0f
+            DlState.message = "শুরু হচ্ছে..."
+            ContextCompat.startForegroundService(ctx, i)
+        } catch (e: Exception) {
+            DlState.running = false
+            DlState.message = "শুরু করা যায়নি: ${e.message?.take(100)}"
         }
     }
 
@@ -278,12 +314,13 @@ fun Screen() {
             Text("⬇ $APP_NAME", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         TabRow(selectedTabIndex = page) {
-            Tab(selected = page == 0, onClick = { page = 0 }, text = { Text("⬇ ডাউনলোড") })
-            Tab(selected = page == 1, onClick = { page = 1; refresh++ }, text = { Text("📁 আমার ভিডিও") })
+            Tab(selected = page == 0, onClick = { page = 0 }, text = { Text("⬇ ডাউনলোড", fontSize = 13.sp) })
+            Tab(selected = page == 1, onClick = { page = 1; refresh++ }, text = { Text("📁 ভিডিও", fontSize = 13.sp) })
+            Tab(selected = page == 2, onClick = { page = 2 }, text = { Text("🍪 কুকি", fontSize = 13.sp) })
         }
 
         if (page == 1) {
-            val files = remember(refresh, page) { loadVideos(ctx) }
+            val files = remember(refresh, page, DlState.doneCount) { loadVideos(ctx) }
             Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
                 if (files.isEmpty()) {
                     Text("এখনো কোনো ডাউনলোড নেই", modifier = Modifier.padding(top = 20.dp))
@@ -294,7 +331,7 @@ fun Screen() {
                 }
                 files.forEach { f ->
                     Row(
-                        Modifier.fillMaxWidth().clickable { openUri(ctx, f.uri, f.mime) }.padding(vertical = 6.dp),
+                        Modifier.fillMaxWidth().clickable { play(ctx, f.uri) }.padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Thumb(f)
@@ -305,7 +342,7 @@ fun Screen() {
                         }
                         TextButton(onClick = {
                             try {
-                                ctx.contentResolver.delete(f.uri, null, null)
+                                if (f.uri.scheme == "file") File(f.uri.path ?: "").delete() else ctx.contentResolver.delete(f.uri, null, null)
                             } catch (e: Exception) {
                                 msg = "মোছা যায়নি"
                             }
@@ -313,6 +350,86 @@ fun Screen() {
                         }) { Text("✕") }
                     }
                 }
+            }
+        } else if (page == 2 && fbLogin) {
+            Column(Modifier.fillMaxSize()) {
+                AndroidView(
+                    factory = { c ->
+                        WebView(c).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.userAgentString = FB_UA
+                            webViewClient = WebViewClient()
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            loadUrl("https://m.facebook.com/login")
+                        }
+                    },
+                    onRelease = { it.destroy() },
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                )
+                Row(
+                    Modifier.fillMaxWidth().padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val ok = saveFbCookies(ctx)
+                            cookieMsg = if (ok) "✔ Facebook কুকি সেভ হয়েছে" else "লগইন সম্পন্ন হয়নি — আগে লগইন করুন"
+                            if (ok) fbLogin = false
+                            cookieVer++
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("✔ লগইন হয়েছে, সেভ করুন", fontSize = 13.sp) }
+                    OutlinedButton(onClick = { fbLogin = false }) { Text("← ফিরুন") }
+                }
+            }
+        } else if (page == 2) {
+            val has = remember(cookieVer) { cookieFile.exists() }
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
+                Text("Facebook প্রাইভেট ভিডিও", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "আপনার নিজের অ্যাকাউন্টে যে ভিডিও দেখতে পান (প্রাইভেট বা ফ্রেন্ডস-অনলি), সেগুলো নামাতে একবার লগইন করে কুকি সেভ করুন। " +
+                        "কুকি আপনার লগইনের মতো, শুধু এই ফোনের অ্যাপের ভেতরে থাকে। কাউকে পাঠাবেন না।",
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    if (has) "অবস্থা: কুকি সংরক্ষিত আছে ✔" else "অবস্থা: কুকি নেই",
+                    color = GREEN, fontWeight = FontWeight.Bold
+                )
+                if (cookieMsg.isNotEmpty()) Text(cookieMsg, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { fbLogin = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Facebook-এ লগইন করুন")
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { pickCookie.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("cookies.txt ফাইল বেছে নিন") }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        cookieFile.delete()
+                        cookieMsg = "কুকি মুছে ফেলা হয়েছে"
+                        cookieVer++
+                    },
+                    enabled = has, modifier = Modifier.fillMaxWidth()
+                ) { Text("কুকি মুছুন") }
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("ডাউনলোডে কুকি ব্যবহার করুন", modifier = Modifier.weight(1f))
+                    Switch(checked = useCookies, onCheckedChange = {
+                        useCookies = it
+                        prefs.edit().putBoolean("usecookies", it).apply()
+                    })
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "লগইনে সমস্যা হলে (Facebook কখনো অ্যাপের ভেতরের লগইন আটকায়) ব্রাউজারের এক্সটেনশন থেকে cookies.txt বানিয়ে ওপরের বাটনে বেছে নিন।",
+                    fontSize = 12.sp
+                )
             }
         } else {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
@@ -338,9 +455,15 @@ fun Screen() {
                 Text(msg, color = GREEN, fontWeight = FontWeight.Bold)
                 if (upd.contains("ERR")) Text("(ইঞ্জিন আপডেট ব্যর্থ — ইন্টারনেট চেক করুন)", fontSize = 12.sp)
                 if (title.isNotEmpty()) Text(title, maxLines = 2, fontSize = 14.sp)
-                if (busy && opts.isNotEmpty()) {
-                    Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+
+                if (DlState.message.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(DlState.message, fontWeight = FontWeight.Bold)
+                    if (DlState.running) {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(progress = { DlState.progress }, modifier = Modifier.fillMaxWidth())
+                        Text("অ্যাপ বন্ধ করলেও ডাউনলোড চলবে", fontSize = 12.sp)
+                    }
                 }
 
                 if (opts.isNotEmpty()) {
@@ -367,21 +490,21 @@ fun Screen() {
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { startDownload() }, enabled = !busy && sel != null,
+                            onClick = { startDownload() }, enabled = !busy && !DlState.running && sel != null,
                             modifier = Modifier.weight(1f)
                         ) { Text("⬇ ডাউনলোড") }
                         Button(
                             onClick = { try { YoutubeDL.getInstance().destroyProcessById(PID) } catch (_: Exception) {} },
-                            enabled = busy,
+                            enabled = DlState.running,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
                         ) { Text("■ থামান") }
                     }
-                    done?.let { u ->
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { openUri(ctx, u) }, modifier = Modifier.weight(1f)) { Text("▶ চালান") }
-                            OutlinedButton(onClick = { page = 1; refresh++ }, modifier = Modifier.weight(1f)) { Text("📁 তালিকা") }
-                        }
+                }
+                DlState.doneUri?.let { u ->
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { play(ctx, u) }, modifier = Modifier.weight(1f)) { Text("▶ চালান") }
+                        OutlinedButton(onClick = { page = 1; refresh++ }, modifier = Modifier.weight(1f)) { Text("📁 তালিকা") }
                     }
                 }
 
